@@ -50,7 +50,7 @@ app.get("/call", async (req, res) => {
     const call = await twilioClient.calls.create({
       to: MY_PHONE_NUMBER,
       from: TWILIO_PHONE_NUMBER,
-      url: `https://${PUBLIC_DOMAIN}/twiml`,
+      twiml: `<Response><Connect><ConversationRelay url="wss://${PUBLIC_DOMAIN}/ws" welcomeGreeting="${GREETING}" /></Connect></Response>`,
     });
     res.send(`Calling you now (call ${call.sid})`);
   } catch (err) {
