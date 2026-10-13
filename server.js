@@ -21,12 +21,19 @@ const {
   UPSTASH_REDIS_REST_TOKEN,
   GOOGLE_CALENDAR_ICAL_URL,
   GOOGLE_SHEET_CSV_URL,
+  SHEET_SCRIPT_URL,
+  SHEET_SCRIPT_SECRET,
   TIMEZONE = "America/Chicago",
   CLAUDE_MODEL = "claude-haiku-5-5",
   PORT = 8080,
 } = process.env;
 
-const GREETING = "Hey Boss, whats up?";
+const GREETING = "Hey, it's Claude. What's up?";
+
+// The to-do sheet can be read from a published CSV link, or read AND edited
+// through a small Google Apps Script (SHEET_SCRIPT_URL).
+const SHEET_READABLE = Boolean(SHEET_SCRIPT_URL || GOOGLE_SHEET_CSV_URL);
+const SHEET_EDITABLE = Boolean(SHEET_SCRIPT_URL);
 
 const anthropic = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
 const twilioClient = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
@@ -89,10 +96,14 @@ Your notes are updated automatically after each call. If they ask you to remembe
 You can read their Google Calendar with the get_calendar_events tool. Before using it, say a few quick words like "Let me check" so there's no silence. You can only read the calendar, not add or change events, so if they ask for that, tell them you can't yet.`
       : ""
   }${
-    GOOGLE_SHEET_CSV_URL
+    SHEET_READABLE
       ? `
 
-You can read their to-do sheet with the get_task_list tool. Say a few quick words like "Let me look" before using it. You can only read the sheet, not change it.${
+You can read their to-do sheet with the get_task_list tool. Say a few quick words like "Let me look" before using it.${
+          SHEET_EDITABLE
+            ? ` You can also add items with add_task, change existing items with update_task (due date, status, category, priority, notes, or the name), and delete items with remove_task. Before adding, make sure you have the name and, if there is one, the due date; repeat back what you're adding. Before editing or removing, check the list with get_task_list so you use the exact name and the sheet's dropdown choices. Briefly say what you changed afterward. Only remove an item after they clearly confirm which one. If they say they finished something, offer to mark it done with update_task instead of removing it. Dates for tools are YYYY-MM-DD.`
+            : " You can only read the sheet, not change it."
+        }${
           dueSoon
             ? ` These items are overdue or due within two days:
 ${dueSoon}
@@ -231,15 +242,38 @@ async function getCalendarEvents(startYmd, endYmd) {
 // ---------------------------------------------------------------------------
 // Task sheet (read-only): reads a Google Sheet published to the web as CSV.
 // ---------------------------------------------------------------------------
-let sheetCache = { rows: null, fetchedAt: 0 };
+let sheetCache = { rows: null, options: {}, fetchedAt: 0 };
 
 async function getSheetRows() {
   if (sheetCache.rows && Date.now() - sheetCache.fetchedAt < 2 * 60 * 1000) return sheetCache.rows;
-  const res = await fetch(GOOGLE_SHEET_CSV_URL);
-  if (!res.ok) throw new Error(`Sheet returned ${res.status}`);
-  const rows = parseCsv(await res.text(), { relax_column_count: true, skip_empty_lines: true });
-  sheetCache = { rows, fetchedAt: Date.now() };
+  let rows;
+  let options = {};
+  if (SHEET_SCRIPT_URL) {
+    const res = await fetch(`${SHEET_SCRIPT_URL}?key=${encodeURIComponent(SHEET_SCRIPT_SECRET ?? "")}`);
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    rows = data.rows;
+    options = data.options ?? {};
+  } else {
+    const res = await fetch(GOOGLE_SHEET_CSV_URL);
+    if (!res.ok) throw new Error(`Sheet returned ${res.status}`);
+    rows = parseCsv(await res.text(), { relax_column_count: true, skip_empty_lines: true });
+  }
+  sheetCache = { rows, options, fetchedAt: Date.now() };
   return rows;
+}
+
+// Sends an add/remove request to the Apps Script attached to your sheet.
+async function editSheet(body) {
+  const res = await fetch(SHEET_SCRIPT_URL, {
+    method: "POST",
+    headers: { "Content-Type": "text/plain" },
+    body: JSON.stringify({ ...body, key: SHEET_SCRIPT_SECRET }),
+  });
+  const data = await res.json();
+  sheetCache = { rows: null, options: {}, fetchedAt: 0 }; // read fresh next time
+  if (data.error) throw new Error(data.error);
+  return data.message;
 }
 
 // Turns "10/14/2026" or "2026-10-14" into "2026-10-14".
@@ -251,7 +285,10 @@ function parseDueDate(value) {
     return `${year}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
   }
   m = v.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+  if (m) return `${m[1]}-${m[2]}-${m[3]}`;
+  // Other formats, like "Oct 14, 2026"
+  const d = v && /\d{4}/.test(v) ? new Date(v) : null;
+  return d && !isNaN(d) ? `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}` : null;
 }
 
 const daysBetween = (fromYmd, toYmd) =>
@@ -296,12 +333,16 @@ async function getTasks() {
 
 async function getTaskList() {
   const tasks = await getTasks();
-  return tasks.length ? tasks.map((t) => `- ${t.text}`).join("\n") : "The task sheet is empty.";
+  const list = tasks.length ? tasks.map((t) => `- ${t.text}`).join("\n") : "The task sheet is empty.";
+  const choices = Object.entries(sheetCache.options ?? {})
+    .filter(([, values]) => values?.length)
+    .map(([column, values]) => `${column}: ${values.join(", ")}`);
+  return choices.length ? `${list}\n\nDropdown choices (use these exact values): ${choices.join("; ")}` : list;
 }
 
 // Things that are overdue or due within the next 2 days and not marked done.
 async function getDueSoon() {
-  if (!GOOGLE_SHEET_CSV_URL) return "";
+  if (!SHEET_READABLE) return "";
   try {
     const today = localDate(new Date());
     const soon = (await getTasks()).filter((t) => t.due && !t.done && daysBetween(today, t.due) <= 2);
@@ -326,11 +367,59 @@ const TOOLS = [
       required: ["start_date", "end_date"],
     },
   },
-  GOOGLE_SHEET_CSV_URL && {
+  SHEET_READABLE && {
     name: "get_task_list",
     description:
       "Read the caller's to-do sheet: assignments, tasks, and other things they need to do, with due dates, priorities, and notes. Use it whenever they ask what's due, what they need to do, or about a specific assignment or task.",
     input_schema: { type: "object", properties: {} },
+  },
+  SHEET_EDITABLE && {
+    name: "add_task",
+    description: "Add a new item to the caller's to-do sheet.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "What the task or event is" },
+        due_date: { type: "string", description: "Due date as YYYY-MM-DD, if there is one" },
+        category: { type: "string", description: "Optional category, matching ones already used in the sheet when possible" },
+        priority: { type: "string", description: "Optional priority, matching the style already used in the sheet" },
+        comments: { type: "string", description: "Optional notes" },
+      },
+      required: ["name"],
+    },
+  },
+  SHEET_EDITABLE && {
+    name: "update_task",
+    description:
+      "Change an existing item on the caller's to-do sheet, like its due date, name, status, category, priority, or notes. Use the exact current name from get_task_list and only include the fields that should change.",
+    input_schema: {
+      type: "object",
+      properties: {
+        name: { type: "string", description: "Exact current name of the item" },
+        new_name: { type: "string", description: "New name, only if renaming" },
+        due_date: { type: "string", description: "New due date as YYYY-MM-DD" },
+        status: { type: "string", description: "New status, using the sheet's dropdown choices when there are any" },
+        category: { type: "string", description: "New category, using the sheet's dropdown choices when there are any" },
+        priority: { type: "string", description: "New priority, using the sheet's dropdown choices when there are any" },
+        comments: { type: "string", description: "New notes (replaces the old notes)" },
+        clear: {
+          type: "array",
+          items: { type: "string", enum: ["due_date", "status", "category", "priority", "comments"] },
+          description: "Fields to empty out, like removing the due date",
+        },
+      },
+      required: ["name"],
+    },
+  },
+  SHEET_EDITABLE && {
+    name: "remove_task",
+    description:
+      "Delete an item from the caller's to-do sheet. Use the exact name as shown by get_task_list, and only after the caller confirms.",
+    input_schema: {
+      type: "object",
+      properties: { name: { type: "string", description: "Exact name of the item to delete" } },
+      required: ["name"],
+    },
   },
 ].filter(Boolean);
 
@@ -342,10 +431,19 @@ async function runTool(name, input) {
       return await getCalendarEvents(input.start_date, input.end_date);
     }
     if (name === "get_task_list") return await getTaskList();
+    if (name === "add_task") {
+      if (input.due_date && !/^\d{4}-\d{2}-\d{2}$/.test(input.due_date)) return "due_date must be YYYY-MM-DD.";
+      return await editSheet({ action: "add", ...input });
+    }
+    if (name === "update_task") {
+      if (input.due_date && !/^\d{4}-\d{2}-\d{2}$/.test(input.due_date)) return "due_date must be YYYY-MM-DD.";
+      return await editSheet({ action: "update", ...input });
+    }
+    if (name === "remove_task") return await editSheet({ action: "remove", name: input.name });
     return `Unknown tool: ${name}`;
   } catch (err) {
     console.error("Tool error:", err.message);
-    return "Couldn't reach that right now.";
+    return `That didn't work: ${err.message}`;
   }
 }
 
