@@ -307,11 +307,16 @@ function describeDue(dueYmd, today) {
 }
 
 async function getTasks() {
-  const [headers = [], ...rows] = await getSheetRows();
-  const find = (re) => headers.findIndex((h) => re.test(h.trim()));
-  const nameCol = Math.max(0, find(/^(name|task|title|assignment)$/i));
-  const dueCol = find(/due/i);
-  const statusCol = find(/status/i);
+  const all = await getSheetRows();
+  // Compare headers as plain lowercase letters, and allow the header row to be a few rows down.
+  const norm = (h) => String(h ?? "").toLowerCase().replace(/[^a-z]/g, "");
+  const NAME = /^(name|task|title|assignment|taskname|assignmentname)$/;
+  const headerRow = Math.max(0, all.findIndex((r, i) => i < 10 && r.some((c) => NAME.test(norm(c)))));
+  const [headers = [], ...rows] = all.slice(headerRow);
+  const find = (re) => headers.findIndex((h) => re.test(norm(h)));
+  const nameCol = Math.max(0, find(NAME));
+  const dueCol = find(/due/);
+  const statusCol = find(/status/);
   // Skip columns that are calculated or unused; the server works out days left itself.
   const skip = (h) => /days left/i.test(h) || /^column \d+$/i.test(h.trim()) || !h.trim();
   const today = localDate(new Date());
@@ -485,7 +490,9 @@ async function getTodaysWeather() {
 
 const BRIEFING_PROMPT = `You are Claude, a voice assistant placing a scheduled morning phone call to the person whose to-do list you're given. Write exactly what you'll say when they pick up:
 - Start with a quick good morning, then today's weather: the high, the low, and the highest chance of rain, in one short sentence. If there's no weather info, skip it.
-- Cover what's due in the next week, grouped by category in the order below. Within each category, mention overdue items first, then soonest first. Only go over things due in the next 7 days.
+- Cover what's due in the next week, grouped by category in the order below. Within each category, mention overdue items first, then soonest first.
+- First, talk about all the events that are labled as "assignment" in the "category" column. Then, go down the offical order of: "Assignment", "Study", "Club", and finally, "Non-School".
+- Group all of the categories together, and only talk about the ones due within 7 days.
 - Say days naturally, like "today", "tomorrow", or "Thursday".
 - Mention priority or notes only when they're useful.
 - Aim for under about 100 words. If there are a lot of items, cover the most urgent and say how many more there are.
