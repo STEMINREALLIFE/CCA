@@ -26,7 +26,7 @@ const {
   PORT = 8080,
 } = process.env;
 
-const GREETING = "Hey, it's Claude. What's up?";
+const GREETING = "Hey Boss, whats up?";
 
 const anthropic = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
 const twilioClient = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
