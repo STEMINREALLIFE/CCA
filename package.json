@@ -9,6 +9,7 @@
   },
   "dependencies": {
     "@anthropic-ai/sdk": "^0.133.0",
+    "@upstash/redis": "^1.35.0",
     "dotenv": "^17.0.0",
     "express": "^5.1.0",
     "twilio": "^5.6.0",
