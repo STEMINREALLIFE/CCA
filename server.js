@@ -24,11 +24,14 @@ const {
   SHEET_SCRIPT_URL,
   SHEET_SCRIPT_SECRET,
   TIMEZONE = "America/Chicago",
+  WEATHER_PLACE = "San Antonio",
+  WEATHER_LAT = "29.4241",
+  WEATHER_LON = "-98.4936",
   CLAUDE_MODEL = "claude-haiku-5-5",
   PORT = 8080,
 } = process.env;
 
-const GREETING = "Hey Boss. What's up?";
+const GREETING = "Hey, it's Claude. What's up?";
 
 // The to-do sheet can be read from a published CSV link, or read AND edited
 // through a small Google Apps Script (SHEET_SCRIPT_URL).
@@ -459,12 +462,33 @@ const textOf = (content) =>
 // ---------------------------------------------------------------------------
 const pendingBriefings = new Map(); // call SID -> what Claude said when you picked up
 
+// Today's forecast from Open-Meteo (free, no account or key needed).
+async function getTodaysWeather() {
+  try {
+    const url =
+      `https://api.open-meteo.com/v1/forecast?latitude=${WEATHER_LAT}&longitude=${WEATHER_LON}` +
+      `&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max` +
+      `&temperature_unit=fahrenheit&timezone=${encodeURIComponent(TIMEZONE)}&forecast_days=1`;
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`Weather returned ${res.status}`);
+    const { daily } = await res.json();
+    return {
+      high: Math.round(daily.temperature_2m_max[0]),
+      low: Math.round(daily.temperature_2m_min[0]),
+      rain: daily.precipitation_probability_max[0] ?? 0,
+    };
+  } catch (err) {
+    console.error("Couldn't get weather:", err.message);
+    return null;
+  }
+}
+
 const BRIEFING_PROMPT = `You are Claude, a voice assistant placing a scheduled morning phone call to the person whose to-do list you're given. Write exactly what you'll say when they pick up:
-- Start with a quick good morning.
+- Start with a quick good morning, then today's weather: the high, the low, and the highest chance of rain, in one short sentence. If there's no weather info, skip it.
 - Cover what's due in the next week, overdue items first, then soonest first. Group things due the same day.
 - Say days naturally, like "today", "tomorrow", or "Thursday".
 - Mention priority or notes only when they're useful.
-- Aim for under about 80 words. If there are a lot of items, cover the most urgent and say how many more there are.
+- Aim for under about 100 words. If there are a lot of items, cover the most urgent and say how many more there are.
 - End by asking if they want to go over anything.
 This will be read aloud by a text-to-speech voice, so write plain spoken sentences: no lists, markdown, or emoji. If an item's name is a web address, describe it briefly instead of reading it out.
 Output only what you'll say.`;
@@ -478,9 +502,15 @@ async function makeBriefing() {
     console.error("Couldn't load task sheet for briefing:", err.message);
   }
 
-  const fallback = tasks.length
-    ? `Good morning! Here's what's due in the next week. ${tasks.map((t) => t.text).join(". ")}. Want to go over any of it?`
-    : "Good morning! Nothing on your sheet is due in the next week. Anything on your mind?";
+  const weather = await getTodaysWeather();
+  const weatherText = weather
+    ? `${WEATHER_PLACE} today: high of ${weather.high} degrees, low of ${weather.low}, and up to a ${weather.rain} percent chance of rain.`
+    : "";
+
+  const taskFallback = tasks.length
+    ? `Here's what's due in the next week. ${tasks.map((t) => t.text).join(". ")}. Want to go over any of it?`
+    : "Nothing on your sheet is due in the next week. Anything on your mind?";
+  const fallback = `Good morning! ${weatherText ? `${weatherText} ` : ""}${taskFallback}`;
 
   try {
     const response = await anthropic.messages.create({
@@ -492,6 +522,8 @@ async function makeBriefing() {
         {
           role: "user",
           content: `It is ${nowText()}.
+
+Weather: ${weatherText || "(not available)"}
 
 Items due in the next 7 days, including anything overdue:
 ${tasks.map((t) => `- ${t.text}`).join("\n") || "(nothing)"}`,
