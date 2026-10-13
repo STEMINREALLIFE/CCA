@@ -6,6 +6,8 @@ import { WebSocketServer } from "ws";
 import twilio from "twilio";
 import Anthropic from "@anthropic-ai/sdk";
 import { Redis } from "@upstash/redis";
+import IcalExpander from "ical-expander";
+import { parse as parseCsv } from "csv-parse/sync";
 
 const {
   ANTHROPIC_API_KEY,
@@ -17,6 +19,8 @@ const {
   CALL_SECRET,
   UPSTASH_REDIS_REST_URL,
   UPSTASH_REDIS_REST_TOKEN,
+  GOOGLE_CALENDAR_ICAL_URL,
+  GOOGLE_SHEET_CSV_URL,
   TIMEZONE = "America/Chicago",
   CLAUDE_MODEL = "claude-haiku-5-5",
   PORT = 8080,
@@ -55,7 +59,7 @@ async function loadNotes() {
   }
 }
 
-function buildSystemPrompt(notes) {
+function buildSystemPrompt(notes, dueSoon = "") {
   const memorySection = notes
     ? `You talk with this person regularly. Here are your notes from past calls:
 <memory>
@@ -74,7 +78,25 @@ You already opened the call by saying: "${GREETING}"
 It is currently ${nowText()}.
 
 ${memorySection}
-Your notes are updated automatically after each call. If they ask you to remember or forget something, you can tell them you will.`;
+Your notes are updated automatically after each call. If they ask you to remember or forget something, you can tell them you will.${
+    GOOGLE_CALENDAR_ICAL_URL
+      ? `
+
+You can read their Google Calendar with the get_calendar_events tool. Before using it, say a few quick words like "Let me check" so there's no silence. You can only read the calendar, not add or change events, so if they ask for that, tell them you can't yet.`
+      : ""
+  }${
+    GOOGLE_SHEET_CSV_URL
+      ? `
+
+You can read their to-do sheet with the get_task_list tool. Say a few quick words like "Let me look" before using it. You can only read the sheet, not change it.${
+          dueSoon
+            ? ` These items are overdue or due within two days:
+${dueSoon}
+Early in the call, once there's a natural moment, briefly remind them about these. Mention them once; don't nag.`
+            : ""
+        }`
+      : ""
+  }`;
 }
 
 const MEMORY_PROMPT = `You maintain the long-term memory notes for Claude, a voice assistant that talks with one person over phone calls. You'll receive the current notes and the transcript of the newest call. Write the complete updated notes.
@@ -98,7 +120,9 @@ Output only the notes, with no preamble.`;
 async function saveCallAndUpdateMemory(history, callTime) {
   if (!redis) return;
   const transcript = history
-    .map((m) => `${m.role === "user" ? "Caller" : "Claude"}: ${m.content}`)
+    .map((m) => [m.role, textOf(m.content).trim()])
+    .filter(([, text]) => text)
+    .map(([role, text]) => `${role === "user" ? "Caller" : "Claude"}: ${text}`)
     .join("\n");
 
   try {
@@ -140,6 +164,192 @@ Write the updated notes.`,
     console.error("Couldn't update memory:", err.message);
   }
 }
+
+// ---------------------------------------------------------------------------
+// Calendar (read-only): reads your Google Calendar's secret iCal link.
+// ---------------------------------------------------------------------------
+let icsCache = { text: "", fetchedAt: 0 };
+
+async function getCalendarIcs() {
+  if (Date.now() - icsCache.fetchedAt < 5 * 60 * 1000 && icsCache.text) return icsCache.text;
+  const res = await fetch(GOOGLE_CALENDAR_ICAL_URL);
+  if (!res.ok) throw new Error(`Calendar returned ${res.status}`);
+  icsCache = { text: await res.text(), fetchedAt: Date.now() };
+  return icsCache.text;
+}
+
+const localDate = (d) => d.toLocaleDateString("en-CA", { timeZone: TIMEZONE }); // YYYY-MM-DD
+const localTime = (d) => d.toLocaleTimeString("en-US", { timeZone: TIMEZONE, hour: "numeric", minute: "2-digit" });
+const dayName = (ymd) =>
+  new Date(`${ymd}T12:00:00Z`).toLocaleDateString("en-US", { timeZone: "UTC", weekday: "long", month: "long", day: "numeric" });
+const addDays = (ymd, n) => new Date(new Date(`${ymd}T12:00:00Z`).getTime() + n * 864e5).toISOString().slice(0, 10);
+
+async function getCalendarEvents(startYmd, endYmd) {
+  const ics = await getCalendarIcs();
+  const expander = new IcalExpander({ ics, maxIterations: 2000 });
+  // Search a slightly wider window, then filter by your local dates.
+  const { events, occurrences } = expander.between(
+    new Date(`${addDays(startYmd, -2)}T00:00:00Z`),
+    new Date(`${addDays(endYmd, 3)}T00:00:00Z`)
+  );
+
+  const items = [
+    ...events.map((e) => ({ title: e.summary, location: e.location, start: e.startDate, end: e.endDate })),
+    ...occurrences.map((o) => ({ title: o.item.summary, location: o.item.location, start: o.startDate, end: o.endDate })),
+  ]
+    .map((x) => {
+      if (x.start.isDate) {
+        const first = x.start.toString().slice(0, 10);
+        const lastDay = addDays(x.end ? x.end.toString().slice(0, 10) : addDays(first, 1), -1);
+        return { ...x, allDay: true, day: first < startYmd ? startYmd : first, first, lastDay };
+      }
+      return { ...x, allDay: false, day: localDate(x.start.toJSDate()) };
+    })
+    .filter((x) => (x.allDay ? x.first <= endYmd && x.lastDay >= startYmd : x.day >= startYmd && x.day <= endYmd))
+    .sort((a, b) =>
+      a.day !== b.day ? (a.day < b.day ? -1 : 1) : a.allDay ? -1 : b.allDay ? 1 : a.start.toJSDate() - b.start.toJSDate()
+    );
+
+  if (!items.length) return `No events between ${dayName(startYmd)} and ${dayName(endYmd)}.`;
+
+  const lines = items.slice(0, 60).map((x) => {
+    const when = x.allDay
+      ? x.lastDay > x.first
+        ? `all day, through ${dayName(x.lastDay)}`
+        : "all day"
+      : `${localTime(x.start.toJSDate())} to ${localTime(x.end.toJSDate())}`;
+    return `${dayName(x.day)}: ${when}, ${x.title || "(no title)"}${x.location ? ` (at ${x.location})` : ""}`;
+  });
+  if (items.length > 60) lines.push(`...and ${items.length - 60} more. Ask about a shorter date range for the rest.`);
+  return lines.join("\n");
+}
+
+// ---------------------------------------------------------------------------
+// Task sheet (read-only): reads a Google Sheet published to the web as CSV.
+// ---------------------------------------------------------------------------
+let sheetCache = { rows: null, fetchedAt: 0 };
+
+async function getSheetRows() {
+  if (sheetCache.rows && Date.now() - sheetCache.fetchedAt < 2 * 60 * 1000) return sheetCache.rows;
+  const res = await fetch(GOOGLE_SHEET_CSV_URL);
+  if (!res.ok) throw new Error(`Sheet returned ${res.status}`);
+  const rows = parseCsv(await res.text(), { relax_column_count: true, skip_empty_lines: true });
+  sheetCache = { rows, fetchedAt: Date.now() };
+  return rows;
+}
+
+// Turns "10/14/2026" or "2026-10-14" into "2026-10-14".
+function parseDueDate(value) {
+  const v = String(value ?? "").trim();
+  let m = v.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (m) {
+    const year = m[3].length === 2 ? `20${m[3]}` : m[3];
+    return `${year}-${m[1].padStart(2, "0")}-${m[2].padStart(2, "0")}`;
+  }
+  m = v.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  return m ? `${m[1]}-${m[2]}-${m[3]}` : null;
+}
+
+const daysBetween = (fromYmd, toYmd) =>
+  Math.round((new Date(`${toYmd}T12:00:00Z`) - new Date(`${fromYmd}T12:00:00Z`)) / 864e5);
+
+function describeDue(dueYmd, today) {
+  if (!dueYmd) return "no due date";
+  const days = daysBetween(today, dueYmd);
+  const when =
+    days === 0 ? "today" : days === 1 ? "tomorrow" : days === -1 ? "yesterday, overdue" :
+    days < 0 ? `${-days} days overdue` : `in ${days} days`;
+  return `due ${dayName(dueYmd)} (${when})`;
+}
+
+async function getTasks() {
+  const [headers = [], ...rows] = await getSheetRows();
+  const find = (re) => headers.findIndex((h) => re.test(h.trim()));
+  const nameCol = Math.max(0, find(/^(name|task|title|assignment)$/i));
+  const dueCol = find(/due/i);
+  const statusCol = find(/status/i);
+  // Skip columns that are calculated or unused; the server works out days left itself.
+  const skip = (h) => /days left/i.test(h) || /^column \d+$/i.test(h.trim()) || !h.trim();
+  const today = localDate(new Date());
+
+  return rows
+    .filter((r) => (r[nameCol] ?? "").trim())
+    .map((r) => {
+      const due = dueCol >= 0 ? parseDueDate(r[dueCol]) : null;
+      const details = headers
+        .map((h, i) => [h.trim(), (r[i] ?? "").trim()])
+        .filter(([h, v], i) => v && i !== nameCol && i !== dueCol && !skip(h))
+        .map(([h, v]) => `${h}: ${v}`);
+      return {
+        name: r[nameCol].trim(),
+        due,
+        done: statusCol >= 0 && /done|complete|finished|submitted/i.test(r[statusCol] ?? ""),
+        text: `${r[nameCol].trim()}, ${describeDue(due, today)}${details.length ? `. ${details.join("; ")}` : ""}`,
+      };
+    })
+    .sort((a, b) => (a.due && b.due ? (a.due < b.due ? -1 : a.due > b.due ? 1 : 0) : a.due ? -1 : b.due ? 1 : 0));
+}
+
+async function getTaskList() {
+  const tasks = await getTasks();
+  return tasks.length ? tasks.map((t) => `- ${t.text}`).join("\n") : "The task sheet is empty.";
+}
+
+// Things that are overdue or due within the next 2 days and not marked done.
+async function getDueSoon() {
+  if (!GOOGLE_SHEET_CSV_URL) return "";
+  try {
+    const today = localDate(new Date());
+    const soon = (await getTasks()).filter((t) => t.due && !t.done && daysBetween(today, t.due) <= 2);
+    return soon.map((t) => `- ${t.text}`).join("\n");
+  } catch (err) {
+    console.error("Couldn't load task sheet:", err.message);
+    return "";
+  }
+}
+
+const TOOLS = [
+  GOOGLE_CALENDAR_ICAL_URL && {
+    name: "get_calendar_events",
+    description:
+      "Look up events on the caller's Google Calendar. Use it whenever they ask about their schedule, plans, free time, or upcoming events. Dates are in the caller's local time zone.",
+    input_schema: {
+      type: "object",
+      properties: {
+        start_date: { type: "string", description: "First day to include, as YYYY-MM-DD" },
+        end_date: { type: "string", description: "Last day to include, as YYYY-MM-DD (same as start_date for one day)" },
+      },
+      required: ["start_date", "end_date"],
+    },
+  },
+  GOOGLE_SHEET_CSV_URL && {
+    name: "get_task_list",
+    description:
+      "Read the caller's to-do sheet: assignments, tasks, and other things they need to do, with due dates, priorities, and notes. Use it whenever they ask what's due, what they need to do, or about a specific assignment or task.",
+    input_schema: { type: "object", properties: {} },
+  },
+].filter(Boolean);
+
+async function runTool(name, input) {
+  try {
+    if (name === "get_calendar_events") {
+      const ymd = /^\d{4}-\d{2}-\d{2}$/;
+      if (!ymd.test(input.start_date) || !ymd.test(input.end_date)) return "Dates must be YYYY-MM-DD.";
+      return await getCalendarEvents(input.start_date, input.end_date);
+    }
+    if (name === "get_task_list") return await getTaskList();
+    return `Unknown tool: ${name}`;
+  } catch (err) {
+    console.error("Tool error:", err.message);
+    return "Couldn't reach that right now.";
+  }
+}
+
+// Pull plain text out of a message (tool calls and results are skipped).
+const textOf = (content) =>
+  typeof content === "string"
+    ? content
+    : content.filter((b) => b.type === "text").map((b) => b.text).join(" ");
 
 // ---------------------------------------------------------------------------
 // Web routes
@@ -211,7 +421,11 @@ wss.on("connection", (ws) => {
   const history = [];
   const callTime = nowText();
   // Start loading memory right away; the greeting plays while this finishes.
-  const systemPromptReady = loadNotes().then(buildSystemPrompt);
+  const systemPromptReady = Promise.all([loadNotes(), getDueSoon()]).then(([notes, dueSoon]) =>
+    buildSystemPrompt(notes, dueSoon)
+  );
+  // Warm up the calendar so lookups during the call are quick.
+  if (GOOGLE_CALENDAR_ICAL_URL) getCalendarIcs().catch(() => {});
   let abortController = null;
 
   const send = (msg) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
@@ -219,44 +433,71 @@ wss.on("connection", (ws) => {
   // The API wants user/assistant turns to alternate, so merge back-to-back user turns.
   const addUserTurn = (text) => {
     const last = history[history.length - 1];
-    if (last?.role === "user") last.content += " " + text;
+    if (last?.role === "user" && typeof last.content === "string") last.content += " " + text;
+    else if (last?.role === "user") last.content.push({ type: "text", text });
     else history.push({ role: "user", content: text });
   };
 
   async function respond() {
     abortController?.abort();
-    abortController = new AbortController();
-    let reply = "";
+    const controller = new AbortController();
+    abortController = controller;
+    const system = await systemPromptReady;
+    let spoken = "";
 
     try {
-      const stream = anthropic.messages.stream(
-        {
-          model: CLAUDE_MODEL,
-          max_tokens: 300,
-          // Thinking adds a pause before speaking, so keep it off for phone replies.
-          thinking: { type: "disabled" },
-          system: await systemPromptReady,
-          messages: history,
-        },
-        { signal: abortController.signal }
-      );
-      // Send words to Twilio as they arrive so speech starts quickly.
-      for await (const event of stream) {
-        if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
-          reply += event.delta.text;
-          send({ type: "text", token: event.delta.text, last: false });
+      // Claude may use a tool (like the calendar), then keep talking. Allow a few rounds.
+      for (let round = 0; round < 4; round++) {
+        spoken = "";
+        const stream = anthropic.messages.stream(
+          {
+            model: CLAUDE_MODEL,
+            max_tokens: 400,
+            // Thinking adds a pause before speaking, so keep it off for phone replies.
+            thinking: { type: "disabled" },
+            system,
+            tools: TOOLS.length ? TOOLS : undefined,
+            messages: history,
+          },
+          { signal: controller.signal }
+        );
+        // Send words to Twilio as they arrive so speech starts quickly.
+        for await (const event of stream) {
+          if (event.type === "content_block_delta" && event.delta.type === "text_delta") {
+            spoken += event.delta.text;
+            send({ type: "text", token: event.delta.text, last: false });
+          }
         }
+        const message = await stream.finalMessage();
+
+        if (message.stop_reason !== "tool_use") {
+          if (spoken) history.push({ role: "assistant", content: spoken });
+          spoken = "";
+          break;
+        }
+
+        const results = [];
+        for (const block of message.content) {
+          if (block.type !== "tool_use") continue;
+          console.log(`Tool: ${block.name} ${JSON.stringify(block.input)}`);
+          results.push({ type: "tool_result", tool_use_id: block.id, content: await runTool(block.name, block.input) });
+        }
+        if (controller.signal.aborted) return;
+        history.push({ role: "assistant", content: message.content });
+        history.push({ role: "user", content: results });
+        spoken = "";
       }
       send({ type: "text", token: "", last: true });
     } catch (err) {
       const aborted = err instanceof Anthropic.APIUserAbortError || err.name === "AbortError";
-      if (!aborted) {
+      if (aborted) {
+        // Keep whatever Claude managed to say before you talked over it.
+        if (spoken) history.push({ role: "assistant", content: spoken });
+      } else {
         console.error("Claude error:", err.message);
         send({ type: "text", token: "Sorry, I hit a snag. Can you say that again?", last: true });
       }
     }
-
-    if (reply) history.push({ role: "assistant", content: reply });
   }
 
   ws.on("message", async (raw) => {
@@ -275,7 +516,7 @@ wss.on("connection", (ws) => {
         console.log(`You: ${msg.voicePrompt}`);
         addUserTurn(msg.voicePrompt);
         await respond();
-        console.log(`Claude: ${history[history.length - 1]?.content}`);
+        console.log(`Claude: ${textOf(history[history.length - 1]?.content ?? "")}`);
         break;
       case "interrupt":
         // You started talking over Claude, so stop generating.
