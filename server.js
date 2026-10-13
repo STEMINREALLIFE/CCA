@@ -1,5 +1,6 @@
 import "dotenv/config";
 import http from "node:http";
+import crypto from "node:crypto";
 import express from "express";
 import { WebSocketServer } from "ws";
 import twilio from "twilio";
@@ -145,11 +146,24 @@ Write the updated notes.`,
 // ---------------------------------------------------------------------------
 const app = express();
 
+// A hidden WebSocket path, so only calls set up by this server can reach Claude.
+const WS_PATH = `/ws/${crypto.createHash("sha256").update(String(CALL_SECRET)).digest("hex").slice(0, 32)}`;
+
 const twiml = () =>
-  `<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay url="wss://${PUBLIC_DOMAIN}/ws" welcomeGreeting="${GREETING}" /></Connect></Response>`;
+  `<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay url="wss://${PUBLIC_DOMAIN}${WS_PATH}" welcomeGreeting="${GREETING}" /></Connect></Response>`;
+
+const digitsOnly = (phone) => String(phone ?? "").replace(/\D/g, "");
 
 // Twilio asks this URL what to do when someone calls your Twilio number.
-app.all("/twiml", (req, res) => res.type("text/xml").send(twiml()));
+// Only your own number gets through; every other caller is rejected.
+app.all("/twiml", express.urlencoded({ extended: false }), (req, res) => {
+  const caller = req.body?.From ?? req.query.From;
+  if (digitsOnly(caller) !== digitsOnly(MY_PHONE_NUMBER)) {
+    if (caller) console.log(`Rejected a call from ${caller}`);
+    return res.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response><Reject /></Response>`);
+  }
+  res.type("text/xml").send(twiml());
+});
 
 // Visit /call?key=YOUR_SECRET to make Claude call your phone.
 app.get("/call", async (req, res) => {
@@ -190,7 +204,7 @@ app.get("/transcripts", async (req, res) => {
 // The live call
 // ---------------------------------------------------------------------------
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: "/ws" });
+const wss = new WebSocketServer({ server, path: WS_PATH });
 
 // One WebSocket connection = one phone call.
 wss.on("connection", (ws) => {
