@@ -28,7 +28,7 @@ const {
   PORT = 8080,
 } = process.env;
 
-const GREETING = "Hey, it's Claude. What's up?";
+const GREETING = "Hey Boss. What's up?";
 
 // The to-do sheet can be read from a published CSV link, or read AND edited
 // through a small Google Apps Script (SHEET_SCRIPT_URL).
