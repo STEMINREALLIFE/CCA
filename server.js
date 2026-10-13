@@ -253,7 +253,7 @@ async function getSheetRows() {
   let options = {};
   if (SHEET_SCRIPT_URL) {
     const res = await fetch(`${SHEET_SCRIPT_URL}?key=${encodeURIComponent(SHEET_SCRIPT_SECRET ?? "")}`);
-    const data = await res.json();
+    const data = await readScriptJson(res);
     if (data.error) throw new Error(data.error);
     rows = data.rows;
     options = data.options ?? {};
@@ -266,14 +266,26 @@ async function getSheetRows() {
   return rows;
 }
 
-// Sends an add/remove request to the Apps Script attached to your sheet.
+// Reads the Apps Script's reply. If Google sent an error page instead of data,
+// pull out its message so the logs (and Claude Call) can say what went wrong.
+async function readScriptJson(res) {
+  const text = await res.text();
+  try {
+    return JSON.parse(text);
+  } catch {
+    const detail = text.replace(/<style[\s\S]*?<\/style>|<script[\s\S]*?<\/script>/gi, " ").replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim().slice(0, 200);
+    throw new Error(`The sheet script sent back a Google page instead of data (status ${res.status}): ${detail}`);
+  }
+}
+
+// Sends an add/edit/remove request to the Apps Script attached to your sheet.
 async function editSheet(body) {
   const res = await fetch(SHEET_SCRIPT_URL, {
     method: "POST",
     headers: { "Content-Type": "text/plain" },
     body: JSON.stringify({ ...body, key: SHEET_SCRIPT_SECRET }),
   });
-  const data = await res.json();
+  const data = await readScriptJson(res);
   sheetCache = { rows: null, options: {}, fetchedAt: 0 }; // read fresh next time
   if (data.error) throw new Error(data.error);
   return data.message;
