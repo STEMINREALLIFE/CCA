@@ -59,7 +59,7 @@ async function loadNotes() {
   }
 }
 
-function buildSystemPrompt(notes, dueSoon = "") {
+function buildSystemPrompt(notes, dueSoon = "", opening = GREETING) {
   const memorySection = notes
     ? `You talk with this person regularly. Here are your notes from past calls:
 <memory>
@@ -74,7 +74,11 @@ Everything you write will be read aloud by a text-to-speech voice, so:
 - Never use markdown, bullet points, emoji, or symbols that sound odd when spoken.
 - Write numbers and abbreviations the way you'd say them out loud.
 - If you didn't catch something, just ask them to repeat it.
-You already opened the call by saying: "${GREETING}"
+You already opened the call by saying: "${opening}"${
+    opening !== GREETING
+      ? "\nThis is your scheduled morning call, and that opening already covered what's due this week, so don't repeat it unless they ask."
+      : ""
+  }
 It is currently ${nowText()}.
 
 ${memorySection}
@@ -352,6 +356,61 @@ const textOf = (content) =>
     : content.filter((b) => b.type === "text").map((b) => b.text).join(" ");
 
 // ---------------------------------------------------------------------------
+// Morning briefing: /call?briefing=1 writes a short rundown of what's due
+// this week and uses it as the opening line of the call.
+// ---------------------------------------------------------------------------
+const pendingBriefings = new Map(); // call SID -> what Claude said when you picked up
+
+const BRIEFING_PROMPT = `You are Claude, a voice assistant placing a scheduled morning phone call to the person whose to-do list you're given. Write exactly what you'll say when they pick up:
+- Start with a quick good morning.
+- Cover what's due in the next week, overdue items first, then soonest first. Group things due the same day.
+- Say days naturally, like "today", "tomorrow", or "Thursday".
+- Mention priority or notes only when they're useful.
+- Aim for under about 80 words. If there are a lot of items, cover the most urgent and say how many more there are.
+- End by asking if they want to go over anything.
+This will be read aloud by a text-to-speech voice, so write plain spoken sentences: no lists, markdown, or emoji. If an item's name is a web address, describe it briefly instead of reading it out.
+Output only what you'll say.`;
+
+async function makeBriefing() {
+  const today = localDate(new Date());
+  let tasks = [];
+  try {
+    tasks = (await getTasks()).filter((t) => t.due && !t.done && daysBetween(today, t.due) <= 7);
+  } catch (err) {
+    console.error("Couldn't load task sheet for briefing:", err.message);
+  }
+
+  const fallback = tasks.length
+    ? `Good morning! Here's what's due in the next week. ${tasks.map((t) => t.text).join(". ")}. Want to go over any of it?`
+    : "Good morning! Nothing on your sheet is due in the next week. Anything on your mind?";
+
+  try {
+    const response = await anthropic.messages.create({
+      model: CLAUDE_MODEL,
+      max_tokens: 400,
+      thinking: { type: "disabled" },
+      system: BRIEFING_PROMPT,
+      messages: [
+        {
+          role: "user",
+          content: `It is ${nowText()}.
+
+Items due in the next 7 days, including anything overdue:
+${tasks.map((t) => `- ${t.text}`).join("\n") || "(nothing)"}`,
+        },
+      ],
+    });
+    return textOf(response.content).trim() || fallback;
+  } catch (err) {
+    console.error("Couldn't write briefing:", err.message);
+    return fallback;
+  }
+}
+
+const escapeXml = (text) =>
+  String(text).replace(/[<>&"']/g, (c) => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[c]);
+
+// ---------------------------------------------------------------------------
 // Web routes
 // ---------------------------------------------------------------------------
 const app = express();
@@ -359,8 +418,8 @@ const app = express();
 // A hidden WebSocket path, so only calls set up by this server can reach Claude.
 const WS_PATH = `/ws/${crypto.createHash("sha256").update(String(CALL_SECRET)).digest("hex").slice(0, 32)}`;
 
-const twiml = () =>
-  `<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay url="wss://${PUBLIC_DOMAIN}${WS_PATH}" welcomeGreeting="${GREETING}" /></Connect></Response>`;
+const twiml = (opening = GREETING) =>
+  `<?xml version="1.0" encoding="UTF-8"?><Response><Connect><ConversationRelay url="wss://${PUBLIC_DOMAIN}${WS_PATH}" welcomeGreeting="${escapeXml(opening)}" /></Connect></Response>`;
 
 const digitsOnly = (phone) => String(phone ?? "").replace(/\D/g, "");
 
@@ -376,14 +435,23 @@ app.all("/twiml", express.urlencoded({ extended: false }), (req, res) => {
 });
 
 // Visit /call?key=YOUR_SECRET to make Claude call your phone.
+// Add &briefing=1 for a morning call that starts with what's due this week.
 app.get("/call", async (req, res) => {
   if (req.query.key !== CALL_SECRET) return res.status(403).send("Wrong key.");
   try {
+    const briefing = req.query.briefing ? await makeBriefing() : null;
     const call = await twilioClient.calls.create({
       to: MY_PHONE_NUMBER,
       from: TWILIO_PHONE_NUMBER,
-      twiml: twiml(),
+      twiml: twiml(briefing ?? GREETING),
+      // For scheduled calls, give up after about 20 seconds of ringing so voicemail is less likely to answer.
+      ...(briefing ? { timeout: 20 } : {}),
     });
+    if (briefing) {
+      pendingBriefings.set(call.sid, briefing);
+      setTimeout(() => pendingBriefings.delete(call.sid), 10 * 60 * 1000);
+      console.log(`Morning briefing: ${briefing}`);
+    }
     res.send(`Calling you now (call ${call.sid})`);
   } catch (err) {
     console.error("Failed to start call:", err.message);
@@ -421,8 +489,12 @@ wss.on("connection", (ws) => {
   const history = [];
   const callTime = nowText();
   // Start loading memory right away; the greeting plays while this finishes.
-  const systemPromptReady = Promise.all([loadNotes(), getDueSoon()]).then(([notes, dueSoon]) =>
-    buildSystemPrompt(notes, dueSoon)
+  // Twilio's "setup" message tells us which call this is, so we know if it opened with a briefing.
+  let resolveOpening;
+  const openingReady = new Promise((resolve) => (resolveOpening = resolve));
+  setTimeout(() => resolveOpening(GREETING), 3000);
+  const systemPromptReady = Promise.all([loadNotes(), getDueSoon(), openingReady]).then(
+    ([notes, dueSoon, opening]) => buildSystemPrompt(notes, opening === GREETING ? dueSoon : "", opening)
   );
   // Warm up the calendar so lookups during the call are quick.
   if (GOOGLE_CALENDAR_ICAL_URL) getCalendarIcs().catch(() => {});
@@ -511,6 +583,8 @@ wss.on("connection", (ws) => {
     switch (msg.type) {
       case "setup":
         console.log(`Call connected: ${msg.callSid}`);
+        resolveOpening(pendingBriefings.get(msg.callSid) ?? GREETING);
+        pendingBriefings.delete(msg.callSid);
         break;
       case "prompt":
         console.log(`You: ${msg.voicePrompt}`);
