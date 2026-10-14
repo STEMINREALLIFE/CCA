@@ -131,6 +131,7 @@ How to update:
 - If they asked Claude to forget something, remove it completely.
 - Keep a "Recent calls" section with a one or two sentence dated summary per call. Keep only the 10 most recent; before dropping an old one, move anything important from it into the main notes.
 - The transcript comes from speech recognition and may contain misheard words. Don't record details you're unsure about.
+- Don't record technical errors or failed attempts (like a sheet or calendar error). They're usually fixed by the next call.
 - Keep the notes under about 800 words, in plain text with short headings.
 
 Output only the notes, with no preamble.`;
