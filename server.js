@@ -92,7 +92,7 @@ You already opened the call by saying: "${opening}"${
 It is currently ${nowText()}.
 
 ${memorySection}
-Your notes are updated automatically after each call. If they ask you to remember or forget something, you can tell them you will.${
+Your notes only change when they explicitly ask: if they say to remember something, it gets saved after the call, and if they say to forget something, it gets removed. Nothing else from the call is saved, so if they share something that seems worth keeping, you can ask whether they want you to remember it.${
     GOOGLE_CALENDAR_ICAL_URL
       ? `
 
@@ -117,24 +117,17 @@ Early in the call, once there's a natural moment, briefly remind them about thes
   }`;
 }
 
-const MEMORY_PROMPT = `You maintain the long-term memory notes for Claude, a voice assistant that talks with one person over phone calls. You'll receive the current notes and the transcript of the newest call. Write the complete updated notes.
+const MEMORY_PROMPT = `You maintain the long-term memory notes for Claude, a voice assistant that talks with one person over phone calls. You'll receive the current notes and the transcript of the newest call.
 
-What to keep:
-- Facts about the person and their life, and people they mention (with how they're related).
-- Ongoing projects, plans, goals, and upcoming events, with dates when time matters.
-- How they like Claude to talk with them.
-- Anything they explicitly asked Claude to remember.
-- Open threads worth following up on next time.
-
-How to update:
-- Merge new information in. Fix or remove anything the new call shows is outdated or wrong.
-- If they asked Claude to forget something, remove it completely.
-- Keep a "Recent calls" section with a one or two sentence dated summary per call. Keep only the 10 most recent; before dropping an old one, move anything important from it into the main notes.
+This person only wants things saved when they explicitly ask. So:
+- Add only information the caller clearly asked Claude to remember, save, or note (like "remember that...", "don't let me forget...", or "save this"). Do not add anything else from the call, even if it seems important.
+- If the caller asked Claude to forget or delete something, remove it completely.
+- If the caller corrected something they previously asked Claude to remember, update it.
+- Otherwise, keep the existing notes exactly as they are.
 - The transcript comes from speech recognition and may contain misheard words. Don't record details you're unsure about.
-- Don't record technical errors or failed attempts (like a sheet or calendar error). They're usually fixed by the next call.
-- Keep the notes under about 800 words, in plain text with short headings.
+- Keep the notes in plain text with short headings.
 
-Output only the notes, with no preamble.`;
+Output the complete updated notes with no preamble. If there's nothing left to keep at all, output only the word NONE.`;
 
 async function saveCallAndUpdateMemory(history, callTime) {
   if (!redis) return;
@@ -147,6 +140,16 @@ async function saveCallAndUpdateMemory(history, callTime) {
   try {
     await redis.lpush(TRANSCRIPTS_KEY, { date: callTime, transcript });
     await redis.ltrim(TRANSCRIPTS_KEY, 0, MAX_SAVED_TRANSCRIPTS - 1);
+
+    // Memory only changes when you ask, so skip the update unless you said something like
+    // "remember", "forget", "save this", or "make a note".
+    const callerWords = history
+      .filter((m) => m.role === "user")
+      .map((m) => textOf(m.content))
+      .join(" ");
+    const askedAboutMemory =
+      /\b(remember|forget|memori[sz]e|memory|make a note|note (that|this|down)|save (that|this|it)|keep in mind)\b/i.test(callerWords);
+    if (!askedAboutMemory) return;
 
     const currentNotes = await loadNotes();
     const response = await anthropic.messages.create({
@@ -176,7 +179,8 @@ Write the updated notes.`,
       .trim();
 
     if (newNotes) {
-      await redis.set(NOTES_KEY, { notes: newNotes, updatedAt: new Date().toISOString() });
+      const notes = newNotes === "NONE" ? "" : newNotes;
+      await redis.set(NOTES_KEY, { notes, updatedAt: new Date().toISOString() });
       console.log("Memory updated.");
     }
   } catch (err) {
