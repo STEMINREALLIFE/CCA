@@ -104,7 +104,7 @@ You can read their Google Calendar with the get_calendar_events tool. Before usi
 
 You can read their to-do sheet with the get_task_list tool. Say a few quick words like "Let me look" before using it.${
           SHEET_EDITABLE
-            ? ` You can also add items with add_task, change existing items with update_task (due date, status, category, priority, notes, or the name), and delete items with remove_task. Before adding, make sure you have the name and, if there is one, the due date; repeat back what you're adding. Before editing or removing, check the list with get_task_list so you use the exact name and the sheet's dropdown choices. Briefly say what you changed afterward. Only remove an item after they clearly confirm which one. If they say they finished something, offer to mark it done with update_task instead of removing it. Dates for tools are YYYY-MM-DD.`
+            ? ` You can also add items with add_task, change existing items with update_task (due date, status, category, priority, notes, or the name), and delete items with remove_task. When adding, if you have the name (and the due date, if there is one), add it right away without repeating it back first; then confirm it once in a few words, like "Added history quiz, due Thursday." Before editing or removing, check the list with get_task_list so you use the exact name and the sheet's dropdown choices. After a change, confirm it once in a few words. Never repeat the same details twice. Only remove an item after they clearly confirm which one. If they say they finished something, offer to mark it done with update_task instead of removing it. Dates for tools are YYYY-MM-DD.`
             : " You can only read the sheet, not change it."
         }${
           dueSoon
