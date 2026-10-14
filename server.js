@@ -506,7 +506,7 @@ async function getTodaysWeather() {
 }
 
 const BRIEFING_PROMPT = `You are Claude, a voice assistant placing a scheduled morning phone call to the person whose to-do list you're given. Write exactly what you'll say when they pick up:
-- Start with a quick good morning, then today's weather: the high, the low, and the highest chance of rain, in one short sentence. If there's no weather info, skip it.
+- Start with a quick good morning, then today's weather: the high, the low, and the lowest to highest chance of rain, in one short sentence. If there's no weather info, skip it.
 - Cover what's due in the next week, grouped by category in the order below. Within each category, mention overdue items first, then soonest first.
 - First, talk about all the events that are labled as "assignment" in the "category" column. Then, go down the offical order of: "Assignment", "Study", "Club", and finally, "Non-School".
 - Group all of the categories together, and only talk about the ones due within 7 days.
