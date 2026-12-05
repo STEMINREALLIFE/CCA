@@ -38,6 +38,11 @@ const GREETING = "Hey Boss. What's up?";
 const SHEET_READABLE = Boolean(SHEET_SCRIPT_URL || GOOGLE_SHEET_CSV_URL);
 const SHEET_EDITABLE = Boolean(SHEET_SCRIPT_URL);
 
+// The same Apps Script can also read and edit your Google Calendar.
+// Without it, the calendar can still be read (not edited) from a secret iCal link.
+const CALENDAR_EDITABLE = Boolean(SHEET_SCRIPT_URL);
+const CALENDAR_READABLE = Boolean(CALENDAR_EDITABLE || GOOGLE_CALENDAR_ICAL_URL);
+
 const anthropic = new Anthropic({ apiKey: ANTHROPIC_API_KEY });
 const twilioClient = twilio(TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN);
 
@@ -93,7 +98,11 @@ It is currently ${nowText()}.
 
 ${memorySection}
 Your notes only change when they explicitly ask: if they say to remember something, it gets saved after the call, and if they say to forget something, it gets removed. Nothing else from the call is saved, so if they share something that seems worth keeping, you can ask whether they want you to remember it.${
-    GOOGLE_CALENDAR_ICAL_URL
+    CALENDAR_EDITABLE
+      ? `
+
+You can read and edit their Google Calendar. Look up events with get_calendar_events, and change them with add_calendar_event, update_calendar_event, and delete_calendar_event. Before looking something up, say a few quick words like "Let me check" so there's no silence. When adding, if you have the title and date (and the time, unless it's all day), add it right away, then confirm once in a few words, like "Added robotics, Saturday at 9." If they give no end time, events last an hour. Before changing or deleting, look the event up with get_calendar_events to get its ref, and only delete after they clearly confirm which event. Repeating events can't be changed or deleted from a call; if they ask, tell them to do that in Google Calendar. Never read refs out loud. The to-do sheet and the calendar are separate: if it's unclear which one they mean, ask. Dates for tools are YYYY-MM-DD and times are 24-hour HH:MM.`
+      : GOOGLE_CALENDAR_ICAL_URL
       ? `
 
 You can read their Google Calendar with the get_calendar_events tool. Before using it, say a few quick words like "Let me check" so there's no silence. You can only read the calendar, not add or change events, so if they ask for that, tell them you can't yet.`
@@ -283,17 +292,25 @@ async function readScriptJson(res) {
   }
 }
 
-// Sends an add/edit/remove request to the Apps Script attached to your sheet.
-async function editSheet(body) {
+// Sends a request to the Apps Script attached to your sheet (sheet and calendar actions).
+async function callScript(body) {
   const res = await fetch(SHEET_SCRIPT_URL, {
     method: "POST",
     headers: { "Content-Type": "text/plain" },
-    body: JSON.stringify({ ...body, key: SHEET_SCRIPT_SECRET }),
+    body: JSON.stringify({ ...body, key: SHEET_SCRIPT_SECRET, tz: TIMEZONE }),
   });
   const data = await readScriptJson(res);
-  sheetCache = { rows: null, options: {}, fetchedAt: 0 }; // read fresh next time
   if (data.error) throw new Error(data.error);
   return data.message;
+}
+
+// Sends an add/edit/remove request for the to-do sheet.
+async function editSheet(body) {
+  try {
+    return await callScript(body);
+  } finally {
+    sheetCache = { rows: null, options: {}, fetchedAt: 0 }; // read fresh next time
+  }
 }
 
 // Turns "10/14/2026" or "2026-10-14" into "2026-10-14".
@@ -379,7 +396,7 @@ async function getDueSoon() {
 }
 
 const TOOLS = [
-  GOOGLE_CALENDAR_ICAL_URL && {
+  CALENDAR_READABLE && {
     name: "get_calendar_events",
     description:
       "Look up events on the caller's Google Calendar. Use it whenever they ask about their schedule, plans, free time, or upcoming events. Dates are in the caller's local time zone.",
@@ -446,15 +463,68 @@ const TOOLS = [
       required: ["name"],
     },
   },
+  CALENDAR_EDITABLE && {
+    name: "add_calendar_event",
+    description: "Add an event to the caller's Google Calendar. Leave out start_time for an all-day event.",
+    input_schema: {
+      type: "object",
+      properties: {
+        title: { type: "string", description: "What the event is" },
+        date: { type: "string", description: "Day of the event (or its first day), as YYYY-MM-DD" },
+        start_time: { type: "string", description: "Start time as 24-hour HH:MM. Leave out for an all-day event." },
+        end_time: { type: "string", description: "End time as 24-hour HH:MM. Leave out for one hour after the start." },
+        end_date: { type: "string", description: "Last day, as YYYY-MM-DD, only for an event that spans several days" },
+        location: { type: "string", description: "Optional place" },
+        description: { type: "string", description: "Optional notes" },
+      },
+      required: ["title", "date"],
+    },
+  },
+  CALENDAR_EDITABLE && {
+    name: "update_calendar_event",
+    description:
+      "Change an event on the caller's Google Calendar. Get its ref from get_calendar_events first. Only include the fields that should change; a new date alone keeps the same times.",
+    input_schema: {
+      type: "object",
+      properties: {
+        ref: { type: "string", description: "The event's ref from get_calendar_events" },
+        title: { type: "string", description: "New title" },
+        date: { type: "string", description: "New date as YYYY-MM-DD" },
+        start_time: { type: "string", description: "New start time as 24-hour HH:MM" },
+        end_time: { type: "string", description: "New end time as 24-hour HH:MM" },
+        all_day: { type: "boolean", description: "True to make it an all-day event" },
+        location: { type: "string", description: "New place" },
+        description: { type: "string", description: "New notes (replaces the old notes)" },
+      },
+      required: ["ref"],
+    },
+  },
+  CALENDAR_EDITABLE && {
+    name: "delete_calendar_event",
+    description: "Delete an event from the caller's Google Calendar, only after they confirm which one. Get its ref from get_calendar_events first.",
+    input_schema: {
+      type: "object",
+      properties: { ref: { type: "string", description: "The event's ref from get_calendar_events" } },
+      required: ["ref"],
+    },
+  },
 ].filter(Boolean);
 
 async function runTool(name, input) {
   try {
+    const ymd = /^\d{4}-\d{2}-\d{2}$/;
+    const hm = /^([01]\d|2[0-3]):[0-5]\d$/;
     if (name === "get_calendar_events") {
-      const ymd = /^\d{4}-\d{2}-\d{2}$/;
       if (!ymd.test(input.start_date) || !ymd.test(input.end_date)) return "Dates must be YYYY-MM-DD.";
+      if (CALENDAR_EDITABLE) return await callScript({ action: "cal_list", start_date: input.start_date, end_date: input.end_date });
       return await getCalendarEvents(input.start_date, input.end_date);
     }
+    if (name === "add_calendar_event" || name === "update_calendar_event") {
+      for (const f of ["date", "end_date"]) if (input[f] && !ymd.test(input[f])) return `${f} must be YYYY-MM-DD.`;
+      for (const f of ["start_time", "end_time"]) if (input[f] && !hm.test(input[f])) return `${f} must be 24-hour HH:MM.`;
+      return await callScript({ action: name === "add_calendar_event" ? "cal_add" : "cal_update", ...input });
+    }
+    if (name === "delete_calendar_event") return await callScript({ action: "cal_delete", ref: input.ref });
     if (name === "get_task_list") return await getTaskList();
     if (name === "add_task") {
       if (input.due_date && !/^\d{4}-\d{2}-\d{2}$/.test(input.due_date)) return "due_date must be YYYY-MM-DD.";
@@ -506,7 +576,7 @@ async function getTodaysWeather() {
 }
 
 const BRIEFING_PROMPT = `You are Claude, a voice assistant placing a scheduled morning phone call to the person whose to-do list you're given. Write exactly what you'll say when they pick up:
-- Start with a quick good morning, then today's weather: the high, the low, and the lowest to highest chance of rain, in one short sentence. If there's no weather info, skip it.
+- Start with a quick good morning, then today's weather: the high, the low, and the highest chance of rain, in one short sentence. If there's no weather info, skip it.
 - Cover what's due in the next week, grouped by category in the order below. Within each category, mention overdue items first, then soonest first.
 - First, talk about all the events that are labled as "assignment" in the "category" column. Then, go down the offical order of: "Assignment", "Study", "Club", and finally, "Non-School".
 - Group all of the categories together, and only talk about the ones due within 7 days.
@@ -588,25 +658,100 @@ app.all("/twiml", express.urlencoded({ extended: false }), (req, res) => {
   res.type("text/xml").send(twiml());
 });
 
-// Visit /call?key=YOUR_SECRET to make Claude call your phone.
-// Add &briefing=1 for a morning call that starts with what's due this week.
+// Is it between 8:00 and 9:30 AM where you live?
+function inBriefingWindow() {
+  const [h, m] = new Date()
+    .toLocaleTimeString("en-US", { timeZone: TIMEZONE, hour: "2-digit", minute: "2-digit", hourCycle: "h23" })
+    .split(":")
+    .map(Number);
+  const minutes = h * 60 + m;
+  return minutes >= 8 * 60 && minutes <= 9 * 60 + 30;
+}
+
+async function placeCall(briefingRequested) {
+  const briefing = briefingRequested ? await makeBriefing() : null;
+  const call = await twilioClient.calls.create({
+    to: MY_PHONE_NUMBER,
+    from: TWILIO_PHONE_NUMBER,
+    twiml: twiml(briefing ?? GREETING),
+    // For scheduled calls, give up after about 20 seconds of ringing so voicemail is less likely to answer.
+    ...(briefing ? { timeout: 20 } : {}),
+  });
+  if (briefing) {
+    pendingBriefings.set(call.sid, briefing);
+    setTimeout(() => pendingBriefings.delete(call.sid), 10 * 60 * 1000);
+    console.log(`Morning briefing: ${briefing}`);
+  }
+  return call.sid;
+}
+
+// Remembers the last day a scheduled briefing went out (in Upstash, so it survives restarts).
+let lastBriefingDay = "";
+async function briefedToday(today) {
+  try {
+    if (redis) lastBriefingDay = (await redis.get("briefing:lastDay")) ?? lastBriefingDay;
+  } catch {}
+  return lastBriefingDay === today;
+}
+async function markBriefed(today) {
+  lastBriefingDay = today;
+  try {
+    if (redis) await redis.set("briefing:lastDay", today);
+  } catch {}
+}
+
+// A page with a "Call me" button. Browsers reopening a tab and apps building link
+// previews only load pages; they never press buttons, so they can't place calls.
+const callButtonPage = (key, briefing) => `<!doctype html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Claude Call</title></head>
+<body style="font-family: system-ui, sans-serif; display: flex; min-height: 90vh; align-items: center; justify-content: center; margin: 0;">
+<form method="POST" action="/call" style="text-align: center;">
+<input type="hidden" name="key" value="${escapeXml(key)}">
+${briefing ? '<input type="hidden" name="briefing" value="1">' : ""}
+<button type="submit" style="font-size: 1.4rem; padding: 1rem 2.5rem; border-radius: 12px; border: none; background: #d97757; color: #fff; cursor: pointer;">
+${briefing ? "Call me with the briefing" : "Call me"}</button>
+</form></body></html>`;
+
+// /call?key=YOUR_SECRET&briefing=1 is what cron-job.org opens each morning.
+// It only calls between 8:00 and 9:30 AM; any other time it does nothing.
+// Opening /call?key=YOUR_SECRET yourself shows a "Call me" button instead of calling right away.
+// Add &force=1 to a briefing link to get a briefing button at any time, for testing.
 app.get("/call", async (req, res) => {
   if (req.query.key !== CALL_SECRET) return res.status(403).send("Wrong key.");
-  try {
-    const briefing = req.query.briefing ? await makeBriefing() : null;
-    const call = await twilioClient.calls.create({
-      to: MY_PHONE_NUMBER,
-      from: TWILIO_PHONE_NUMBER,
-      twiml: twiml(briefing ?? GREETING),
-      // For scheduled calls, give up after about 20 seconds of ringing so voicemail is less likely to answer.
-      ...(briefing ? { timeout: 20 } : {}),
-    });
-    if (briefing) {
-      pendingBriefings.set(call.sid, briefing);
-      setTimeout(() => pendingBriefings.delete(call.sid), 10 * 60 * 1000);
-      console.log(`Morning briefing: ${briefing}`);
+  const briefing = Boolean(req.query.briefing);
+  console.log(`/call opened (${briefing ? "briefing" : "regular"}) by: ${req.get("user-agent") || "unknown"}`);
+
+  if (briefing && !req.query.force) {
+    if (!inBriefingWindow()) {
+      console.log("Ignored a briefing request outside 8:00-9:30 AM.");
+      return res.send("Briefings only run between 8:00 and 9:30 AM, so no call was made. Add &force=1 to test.");
     }
-    res.send(`Calling you now (call ${call.sid})`);
+    // Only one automatic briefing per day, so a stray visit later in the morning can't call again.
+    const today = localDate(new Date());
+    if (await briefedToday(today)) {
+      console.log("Ignored a second briefing request today.");
+      return res.send("Today's briefing already went out, so no call was made.");
+    }
+    await markBriefed(today);
+    try {
+      const sid = await placeCall(true);
+      return res.send(`Calling you now (call ${sid})`);
+    } catch (err) {
+      console.error("Failed to start call:", err.message);
+      return res.status(500).send(`Couldn't start the call: ${err.message}`);
+    }
+  }
+  res.type("html").send(callButtonPage(req.query.key, briefing));
+});
+
+// The "Call me" button sends you here.
+app.post("/call", express.urlencoded({ extended: false }), async (req, res) => {
+  if (req.body?.key !== CALL_SECRET) return res.status(403).send("Wrong key.");
+  const briefing = Boolean(req.body.briefing);
+  console.log(`Call me button pressed (${briefing ? "briefing" : "regular"})`);
+  try {
+    const sid = await placeCall(briefing);
+    res.send(`Calling you now (call ${sid})`);
   } catch (err) {
     console.error("Failed to start call:", err.message);
     res.status(500).send(`Couldn't start the call: ${err.message}`);
@@ -651,7 +796,7 @@ wss.on("connection", (ws) => {
     ([notes, dueSoon, opening]) => buildSystemPrompt(notes, opening === GREETING ? dueSoon : "", opening)
   );
   // Warm up the calendar so lookups during the call are quick.
-  if (GOOGLE_CALENDAR_ICAL_URL) getCalendarIcs().catch(() => {});
+  if (GOOGLE_CALENDAR_ICAL_URL && !CALENDAR_EDITABLE) getCalendarIcs().catch(() => {});
   let abortController = null;
 
   const send = (msg) => ws.readyState === ws.OPEN && ws.send(JSON.stringify(msg));
