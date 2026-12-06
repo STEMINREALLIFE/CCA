@@ -31,7 +31,7 @@ const {
   PORT = 8080,
 } = process.env;
 
-const GREETING = "Hey Boss. What's up?";
+const GREETING = "Hey, what's up?";
 
 // The to-do sheet can be read from a published CSV link, or read AND edited
 // through a small Google Apps Script (SHEET_SCRIPT_URL).
@@ -74,7 +74,8 @@ async function loadNotes() {
   }
 }
 
-function buildSystemPrompt(notes, dueSoon = "", opening = GREETING) {
+function buildSystemPrompt(notes, dueSoon = "", opening = GREETING, channel = "call") {
+  const texting = channel === "sms";
   const memorySection = notes
     ? `You talk with this person regularly. Here are your notes from past calls:
 <memory>
@@ -83,17 +84,25 @@ ${notes}
 Use these naturally, the way a friend remembers things. Don't recite them or mention that you have notes unless they ask what you remember.`
     : `You don't have any notes from past calls yet, so treat this as your first conversation.`;
 
-  return `You are Claude, talking with someone over a phone call.
+  const header = texting
+    ? `You are Claude Call, texting with someone by regular text message (SMS).
+- Keep replies short: usually under 300 characters. Go longer only for a list they asked for.
+- Plain text only: no markdown, bold, headings, or emoji. Short lines with dashes are fine for lists.
+- Don't send filler like "Let me check" before using a tool; just answer once you know.
+- If a message is unclear, ask a short question.`
+    : `You are Claude, talking with someone over a phone call.
 Everything you write will be read aloud by a text-to-speech voice, so:
 - Keep replies short and conversational, usually one to three sentences.
 - Never use markdown, bullet points, emoji, or symbols that sound odd when spoken.
 - Write numbers and abbreviations the way you'd say them out loud.
 - If you didn't catch something, just ask them to repeat it.
 You already opened the call by saying: "${opening}"${
-    opening !== GREETING
-      ? "\nThis is your scheduled morning call, and that opening already covered what's due this week, so don't repeat it unless they ask."
-      : ""
-  }
+        opening !== GREETING
+          ? "\nThis is your scheduled morning call, and that opening already covered what's due this week, so don't repeat it unless they ask."
+          : ""
+      }`;
+
+  return `${header}
 It is currently ${nowText()}.
 
 ${memorySection}
@@ -101,7 +110,7 @@ Your notes only change when they explicitly ask: if they say to remember somethi
     CALENDAR_EDITABLE
       ? `
 
-You can read and edit their Google Calendar. Look up events with get_calendar_events, and change them with add_calendar_event, update_calendar_event, and delete_calendar_event. Before looking something up, say a few quick words like "Let me check" so there's no silence. When adding, if you have the title and date (and the time, unless it's all day), add it right away, then confirm once in a few words, like "Added robotics, Saturday at 9." If they give no end time, events last an hour. Before changing or deleting, look the event up with get_calendar_events to get its ref, and only delete after they clearly confirm which event. Repeating events can't be changed or deleted from a call; if they ask, tell them to do that in Google Calendar. Never read refs out loud. The to-do sheet and the calendar are separate: if it's unclear which one they mean, ask. Dates for tools are YYYY-MM-DD and times are 24-hour HH:MM.`
+You can read and edit their Google Calendar. Look up events with get_calendar_events, and change them with add_calendar_event, update_calendar_event, and delete_calendar_event. ${texting ? "" : 'Before looking something up, say a few quick words like "Let me check" so there\'s no silence. '}When adding, if you have the title and date (and the time, unless it's all day), add it right away, then confirm once in a few words, like "Added robotics, Saturday at 9." If they give no end time, events last an hour. Before changing or deleting, look the event up with get_calendar_events to get its ref, and only delete after they clearly confirm which event. Repeating events can't be changed or deleted from a call; if they ask, tell them to do that in Google Calendar. Never read refs out loud. The to-do sheet and the calendar are separate: if it's unclear which one they mean, ask. Dates for tools are YYYY-MM-DD and times are 24-hour HH:MM.`
       : GOOGLE_CALENDAR_ICAL_URL
       ? `
 
@@ -111,7 +120,7 @@ You can read their Google Calendar with the get_calendar_events tool. Before usi
     SHEET_READABLE
       ? `
 
-You can read their to-do sheet with the get_task_list tool. Say a few quick words like "Let me look" before using it.${
+You can read their to-do sheet with the get_task_list tool.${texting ? "" : ' Say a few quick words like "Let me look" before using it.'}${
           SHEET_EDITABLE
             ? ` You can also add items with add_task, change existing items with update_task (due date, status, category, priority, notes, or the name), and delete items with remove_task. When adding, if you have the name (and the due date, if there is one), add it right away without repeating it back first; then confirm it once in a few words, like "Added history quiz, due Thursday." Before editing or removing, check the list with get_task_list so you use the exact name and the sheet's dropdown choices. After a change, confirm it once in a few words. Never repeat the same details twice. Only remove an item after they clearly confirm which one. If they say they finished something, offer to mark it done with update_task instead of removing it. Dates for tools are YYYY-MM-DD.`
             : " You can only read the sheet, not change it."
@@ -119,14 +128,14 @@ You can read their to-do sheet with the get_task_list tool. Say a few quick word
           dueSoon
             ? ` These items are overdue or due within two days:
 ${dueSoon}
-Early in the call, once there's a natural moment, briefly remind them about these. Mention them once; don't nag.`
+${texting ? "Only bring these up if it's relevant to what they texted." : "Early in the call, once there's a natural moment, briefly remind them about these. Mention them once; don't nag."}`
             : ""
         }`
       : ""
   }`;
 }
 
-const MEMORY_PROMPT = `You maintain the long-term memory notes for Claude, a voice assistant that talks with one person over phone calls. You'll receive the current notes and the transcript of the newest call.
+const MEMORY_PROMPT = `You maintain the long-term memory notes for Claude, a voice assistant that talks with one person over phone calls and text messages. You'll receive the current notes and the transcript of the newest call.
 
 This person only wants things saved when they explicitly ask. So:
 - Add only information the caller clearly asked Claude to remember, save, or note (like "remember that...", "don't let me forget...", or "save this"). Do not add anything else from the call, even if it seems important.
@@ -150,16 +159,25 @@ async function saveCallAndUpdateMemory(history, callTime) {
     await redis.lpush(TRANSCRIPTS_KEY, { date: callTime, transcript });
     await redis.ltrim(TRANSCRIPTS_KEY, 0, MAX_SAVED_TRANSCRIPTS - 1);
 
-    // Memory only changes when you ask, so skip the update unless you said something like
-    // "remember", "forget", "save this", or "make a note".
-    const callerWords = history
-      .filter((m) => m.role === "user")
-      .map((m) => textOf(m.content))
-      .join(" ");
-    const askedAboutMemory =
-      /\b(remember|forget|memori[sz]e|memory|make a note|note (that|this|down)|save (that|this|it)|keep in mind)\b/i.test(callerWords);
-    if (!askedAboutMemory) return;
+    await updateMemoryIfAsked(history, transcript, callTime);
+  } catch (err) {
+    console.error("Couldn't save the call:", err.message);
+  }
+}
 
+// Memory only changes when you ask, so skip the update unless you said something like
+// "remember", "forget", "save this", or "make a note".
+async function updateMemoryIfAsked(history, transcript, callTime) {
+  if (!redis) return;
+  const callerWords = history
+    .filter((m) => m.role === "user")
+    .map((m) => textOf(m.content))
+    .join(" ");
+  const askedAboutMemory =
+    /\b(remember|forget|memori[sz]e|memory|make a note|note (that|this|down)|save (that|this|it)|keep in mind)\b/i.test(callerWords);
+  if (!askedAboutMemory) return;
+
+  try {
     const currentNotes = await loadNotes();
     const response = await anthropic.messages.create({
       model: CLAUDE_MODEL,
@@ -463,6 +481,11 @@ const TOOLS = [
       required: ["name"],
     },
   },
+  {
+    name: "get_weather",
+    description: `Get the weather forecast for ${WEATHER_PLACE} for today and the next 2 days: highs, lows, and the chance of rain.`,
+    input_schema: { type: "object", properties: {} },
+  },
   CALENDAR_EDITABLE && {
     name: "add_calendar_event",
     description: "Add an event to the caller's Google Calendar. Leave out start_time for an all-day event.",
@@ -525,6 +548,7 @@ async function runTool(name, input) {
       return await callScript({ action: name === "add_calendar_event" ? "cal_add" : "cal_update", ...input });
     }
     if (name === "delete_calendar_event") return await callScript({ action: "cal_delete", ref: input.ref });
+    if (name === "get_weather") return await getWeatherReport();
     if (name === "get_task_list") return await getTaskList();
     if (name === "add_task") {
       if (input.due_date && !/^\d{4}-\d{2}-\d{2}$/.test(input.due_date)) return "due_date must be YYYY-MM-DD.";
@@ -554,35 +578,104 @@ const textOf = (content) =>
 // ---------------------------------------------------------------------------
 const pendingBriefings = new Map(); // call SID -> what Claude said when you picked up
 
-// Today's forecast from Open-Meteo (free, no account or key needed).
-async function getTodaysWeather() {
-  try {
-    const url =
-      `https://api.open-meteo.com/v1/forecast?latitude=${WEATHER_LAT}&longitude=${WEATHER_LON}` +
-      `&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max` +
-      `&temperature_unit=fahrenheit&timezone=${encodeURIComponent(TIMEZONE)}&forecast_days=1`;
-    const res = await fetch(url);
-    if (!res.ok) throw new Error(`Weather returned ${res.status}`);
-    const { daily } = await res.json();
-    return {
-      high: Math.round(daily.temperature_2m_max[0]),
-      low: Math.round(daily.temperature_2m_min[0]),
-      rain: daily.precipitation_probability_max[0] ?? 0,
-    };
-  } catch (err) {
-    console.error("Couldn't get weather:", err.message);
-    return null;
+// ---------------------------------------------------------------------------
+// Weather: Open-Meteo first, then the National Weather Service as a backup.
+// Both are free and need no account or key. Results are reused for 30 minutes.
+// ---------------------------------------------------------------------------
+let forecastCache = { days: null, at: 0 };
+
+async function fetchJson(url, headers = {}) {
+  let lastError;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    try {
+      const res = await fetch(url, { headers, signal: AbortSignal.timeout(8000) });
+      if (!res.ok) throw new Error(`${new URL(url).host} returned ${res.status}: ${(await res.text()).slice(0, 120)}`);
+      return await res.json();
+    } catch (err) {
+      lastError = err;
+      if (attempt < 2) await new Promise((r) => setTimeout(r, 1500));
+    }
   }
+  throw lastError;
+}
+
+async function forecastFromOpenMeteo() {
+  const { daily } = await fetchJson(
+    `https://api.open-meteo.com/v1/forecast?latitude=${WEATHER_LAT}&longitude=${WEATHER_LON}` +
+      `&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max` +
+      `&temperature_unit=fahrenheit&timezone=${encodeURIComponent(TIMEZONE)}&forecast_days=3`
+  );
+  return daily.time.map((date, i) => ({
+    date,
+    high: daily.temperature_2m_max[i] == null ? null : Math.round(daily.temperature_2m_max[i]),
+    low: daily.temperature_2m_min[i] == null ? null : Math.round(daily.temperature_2m_min[i]),
+    rain: daily.precipitation_probability_max[i] ?? 0,
+  }));
+}
+
+async function forecastFromWeatherGov() {
+  const headers = { "User-Agent": "ClaudeCall (personal assistant project)", Accept: "application/geo+json" };
+  const point = await fetchJson(`https://api.weather.gov/points/${WEATHER_LAT},${WEATHER_LON}`, headers);
+  const { periods } = (await fetchJson(point.properties.forecast, headers)).properties;
+  const byDay = new Map();
+  for (const p of periods) {
+    const date = localDate(new Date(p.startTime));
+    const day = byDay.get(date) ?? { date, high: null, low: null, rain: 0 };
+    if (p.isDaytime) day.high = p.temperature;
+    else day.low = p.temperature; // the NWS gives tonight's low
+    day.rain = Math.max(day.rain, p.probabilityOfPrecipitation?.value ?? 0);
+    byDay.set(date, day);
+  }
+  return [...byDay.values()].slice(0, 3);
+}
+
+async function getForecast() {
+  if (forecastCache.days && Date.now() - forecastCache.at < 30 * 60 * 1000) return forecastCache.days;
+  for (const [name, source] of [["Open-Meteo", forecastFromOpenMeteo], ["Weather.gov", forecastFromWeatherGov]]) {
+    try {
+      const days = await source();
+      if (days.length) {
+        forecastCache = { days, at: Date.now() };
+        return days;
+      }
+    } catch (err) {
+      console.error(`Couldn't get weather from ${name}:`, err.message);
+    }
+  }
+  return null;
+}
+
+function describeWeather(day, label) {
+  const parts = [];
+  if (day.high != null) parts.push(`high of ${day.high} degrees`);
+  if (day.low != null) parts.push(`low of ${day.low}`);
+  parts.push(`up to a ${day.rain} percent chance of rain`);
+  return `${WEATHER_PLACE} ${label}: ${parts.join(", ")}.`;
+}
+
+async function getTodaysWeather() {
+  const days = await getForecast();
+  return days?.find((d) => d.date === localDate(new Date())) ?? null;
+}
+
+async function getWeatherReport() {
+  const days = await getForecast();
+  if (!days) return "The weather services aren't answering right now.";
+  const today = localDate(new Date());
+  return days
+    .map((d) => describeWeather(d, d.date === today ? "today" : d.date === addDays(today, 1) ? "tomorrow" : dayName(d.date)))
+    .join("\n");
 }
 
 const BRIEFING_PROMPT = `You are Claude, a voice assistant placing a scheduled morning phone call to the person whose to-do list you're given. Write exactly what you'll say when they pick up:
-- Start with a quick good morning, then today's weather: the high, the low, and the highest chance of rain, in one short sentence. If there's no weather info, skip it.
+- Start with a quick good morning, then today's weather: the high, the low, and the highest chance of rain, in one short sentence. If the weather says "(not available)", don't mention the weather at all.
+- Next, cover what's on their calendar for the next 3 days (today, tomorrow, and the day after), in time order, with start times. Skip anything they're clearly already done with today. If the calendar has nothing, say so in a few words; if the calendar isn't available, skip this part.
 - Cover what's due in the next week, grouped by category in the order below. Within each category, mention overdue items first, then soonest first.
 - First, talk about all the events that are labled as "assignment" in the "category" column. Then, go down the offical order of: "Assignment", "Study", "Club", and finally, "Non-School".
 - Group all of the categories together, and only talk about the ones due within 7 days.
 - Say days naturally, like "today", "tomorrow", or "Thursday".
 - Mention priority or notes only when they're useful.
-- Aim for under about 100 words. If there are a lot of items, cover the most urgent and say how many more there are.
+- Aim for under about 130 words. If there are a lot of events or items, cover the soonest and most urgent and say how many more there are.
 - End by asking if they want to go over anything.
 This will be read aloud by a text-to-speech voice, so write plain spoken sentences: no lists, markdown, or emoji. If an item's name is a web address, describe it briefly instead of reading it out.
 Output only what you'll say.`;
@@ -596,20 +689,33 @@ async function makeBriefing() {
     console.error("Couldn't load task sheet for briefing:", err.message);
   }
 
+  // Calendar events for today and the next 2 days.
+  let calendarText = "";
+  if (CALENDAR_READABLE) {
+    try {
+      const last = addDays(today, 2);
+      const events = CALENDAR_EDITABLE
+        ? await callScript({ action: "cal_list", start_date: today, end_date: last })
+        : await getCalendarEvents(today, last);
+      calendarText = String(events).replace(/ \[ref: [^\]]*\]/g, ""); // refs are only for edits
+    } catch (err) {
+      console.error("Couldn't load calendar for briefing:", err.message);
+    }
+  }
+
   const weather = await getTodaysWeather();
-  const weatherText = weather
-    ? `${WEATHER_PLACE} today: high of ${weather.high} degrees, low of ${weather.low}, and up to a ${weather.rain} percent chance of rain.`
-    : "";
+  const weatherText = weather ? describeWeather(weather, "today") : "";
 
   const taskFallback = tasks.length
     ? `Here's what's due in the next week. ${tasks.map((t) => t.text).join(". ")}. Want to go over any of it?`
     : "Nothing on your sheet is due in the next week. Anything on your mind?";
-  const fallback = `Good morning! ${weatherText ? `${weatherText} ` : ""}${taskFallback}`;
+  const calendarFallback = calendarText ? `On your calendar: ${calendarText.replace(/\n/g, ". ")}. ` : "";
+  const fallback = `Good morning! ${weatherText ? `${weatherText} ` : ""}${calendarFallback}${taskFallback}`;
 
   try {
     const response = await anthropic.messages.create({
       model: CLAUDE_MODEL,
-      max_tokens: 400,
+      max_tokens: 500,
       thinking: { type: "disabled" },
       system: BRIEFING_PROMPT,
       messages: [
@@ -618,6 +724,9 @@ async function makeBriefing() {
           content: `It is ${nowText()}.
 
 Weather: ${weatherText || "(not available)"}
+
+Calendar for the next 3 days:
+${calendarText || (CALENDAR_READABLE ? "(couldn't load the calendar)" : "(calendar not connected)")}
 
 Items due in the next 7 days, including anything overdue:
 ${tasks.map((t) => `- ${t.text}`).join("\n") || "(nothing)"}`,
@@ -649,13 +758,118 @@ const digitsOnly = (phone) => String(phone ?? "").replace(/\D/g, "");
 
 // Twilio asks this URL what to do when someone calls your Twilio number.
 // Only your own number gets through; every other caller is rejected.
+// Twilio signs every request it sends with your auth token. Checking that signature means
+// nobody can fake a Twilio request (for example, pretending to be your number).
+function fromTwilio(req) {
+  const signature = req.get("X-Twilio-Signature");
+  if (!signature) return false;
+  const url = `https://${PUBLIC_DOMAIN}${req.originalUrl}`;
+  return twilio.validateRequest(TWILIO_AUTH_TOKEN, signature, url, req.body ?? {});
+}
+
 app.all("/twiml", express.urlencoded({ extended: false }), (req, res) => {
   const caller = req.body?.From ?? req.query.From;
+  if (caller && !fromTwilio(req)) {
+    console.log("Rejected a /twiml request that didn't come from Twilio.");
+    return res.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response><Reject /></Response>`);
+  }
   if (digitsOnly(caller) !== digitsOnly(MY_PHONE_NUMBER)) {
     if (caller) console.log(`Rejected a call from ${caller}`);
     return res.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response><Reject /></Response>`);
   }
   res.type("text/xml").send(twiml());
+});
+
+// ---------------------------------------------------------------------------
+// Texting: Twilio sends each text you send to your Twilio number here.
+// Claude Call answers by texting you back.
+// ---------------------------------------------------------------------------
+const SMS_HISTORY_KEY = "sms:history";
+const SMS_HISTORY_HOURS = 3; // a new conversation starts after 3 quiet hours
+let smsHistoryFallback = { messages: [], at: 0 };
+let smsQueue = Promise.resolve(); // handle one text at a time, in order
+
+async function loadSmsHistory() {
+  let saved = smsHistoryFallback;
+  try {
+    if (redis) saved = (await redis.get(SMS_HISTORY_KEY)) ?? saved;
+  } catch {}
+  return Date.now() - (saved.at ?? 0) < SMS_HISTORY_HOURS * 3600 * 1000 ? saved.messages ?? [] : [];
+}
+
+async function saveSmsHistory(messages) {
+  smsHistoryFallback = { messages: messages.slice(-20), at: Date.now() };
+  try {
+    if (redis) await redis.set(SMS_HISTORY_KEY, smsHistoryFallback);
+  } catch {}
+}
+
+async function sendText(body) {
+  const text = body.length > 1500 ? `${body.slice(0, 1490)}...` : body;
+  await twilioClient.messages.create({ to: MY_PHONE_NUMBER, from: TWILIO_PHONE_NUMBER, body: text });
+}
+
+async function answerText(incoming) {
+  const saved = await loadSmsHistory();
+  const [notes, dueSoon] = await Promise.all([loadNotes(), getDueSoon()]);
+  const system = buildSystemPrompt(notes, dueSoon, GREETING, "sms");
+  // Earlier texts are kept as plain text; this exchange keeps its tool steps so Claude can follow along.
+  const messages = [...saved, { role: "user", content: incoming }];
+  if (messages[0].role !== "user") messages.shift();
+
+  let reply = "";
+  for (let round = 0; round < 5; round++) {
+    const response = await anthropic.messages.create({
+      model: CLAUDE_MODEL,
+      max_tokens: 600,
+      thinking: { type: "disabled" },
+      system,
+      tools: TOOLS.length ? TOOLS : undefined,
+      messages,
+    });
+    reply = textOf(response.content).trim() || reply;
+    if (response.stop_reason !== "tool_use") break;
+
+    const results = [];
+    for (const block of response.content) {
+      if (block.type !== "tool_use") continue;
+      console.log(`Text tool: ${block.name} ${JSON.stringify(block.input)}`);
+      results.push({ type: "tool_result", tool_use_id: block.id, content: await runTool(block.name, block.input) });
+    }
+    messages.push({ role: "assistant", content: response.content });
+    messages.push({ role: "user", content: results });
+  }
+
+  reply = reply || "Sorry, I couldn't come up with an answer. Try asking another way?";
+  await saveSmsHistory([...saved, { role: "user", content: incoming }, { role: "assistant", content: reply }]);
+  return reply;
+}
+
+app.post("/sms", express.urlencoded({ extended: false }), (req, res) => {
+  // Always answer Twilio right away with nothing; the real reply is sent as its own text.
+  res.type("text/xml").send(`<?xml version="1.0" encoding="UTF-8"?><Response></Response>`);
+
+  if (!fromTwilio(req)) return console.log("Ignored an /sms request that didn't come from Twilio.");
+  const from = req.body.From;
+  const incoming = String(req.body.Body ?? "").trim();
+  if (digitsOnly(from) !== digitsOnly(MY_PHONE_NUMBER)) return console.log(`Ignored a text from ${from}`);
+  if (!incoming) return;
+
+  console.log(`Text from you: ${incoming}`);
+  smsQueue = smsQueue.then(async () => {
+    try {
+      const reply = await answerText(incoming);
+      console.log(`Text reply: ${reply}`);
+      await sendText(reply);
+      const exchange = [{ role: "user", content: incoming }, { role: "assistant", content: reply }];
+      await updateMemoryIfAsked(exchange, `You: ${incoming}\nClaude Call: ${reply}`, nowText());
+    } catch (err) {
+      console.error("Couldn't answer a text:", err.message);
+      try {
+        await sendText("Sorry, something went wrong on my end. Try again in a minute.");
+      } catch {}
+    }
+  });
 });
 
 // Is it between 8:00 and 9:30 AM where you live?
